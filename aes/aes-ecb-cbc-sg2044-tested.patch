@@ -1,0 +1,475 @@
+diff --git a/src/hotspot/cpu/riscv/globals_riscv.hpp b/src/hotspot/cpu/riscv/globals_riscv.hpp
+index 7e77815..95eed14 100644
+--- a/src/hotspot/cpu/riscv/globals_riscv.hpp
++++ b/src/hotspot/cpu/riscv/globals_riscv.hpp
+@@ -127,6 +127,8 @@ define_pd_global(bool, InlineTypeReturnedAsFields, false);
+   product(bool, UseZvkg, false, DIAGNOSTIC, "Use Zvkg instructions")             \
+   product(bool, UseZvkn, false, DIAGNOSTIC,                                      \
+           "Use Zvkn group extension, Zvkned, Zvknhb, Zvkb, Zvkt")                \
++  product(bool, UseRiscvExperimentalAES, false, EXPERIMENTAL,                   \
++          "Enable secret-indexed scalar AES encryption for benchmarking")      \
+   product(bool, UseCtxFencei, false, EXPERIMENTAL,                               \
+           "Use PR_RISCV_CTX_SW_FENCEI_ON to avoid explicit icache flush")
+ 
+diff --git a/src/hotspot/cpu/riscv/stubGenerator_riscv.cpp b/src/hotspot/cpu/riscv/stubGenerator_riscv.cpp
+index 7cefb1e..8822dbb 100644
+--- a/src/hotspot/cpu/riscv/stubGenerator_riscv.cpp
++++ b/src/hotspot/cpu/riscv/stubGenerator_riscv.cpp
+@@ -67,6 +67,50 @@
+ 
+ #define BIND(label) bind(label); BLOCK_COMMENT(#label ":")
+ 
++// Experimental AES tables. The generated loads are secret-indexed.
++namespace {
++constexpr uint8_t S[256] = {
++0x63,0x7c,0x77,0x7b,0xf2,0x6b,0x6f,0xc5,0x30,0x01,0x67,0x2b,0xfe,0xd7,0xab,0x76,
++0xca,0x82,0xc9,0x7d,0xfa,0x59,0x47,0xf0,0xad,0xd4,0xa2,0xaf,0x9c,0xa4,0x72,0xc0,
++0xb7,0xfd,0x93,0x26,0x36,0x3f,0xf7,0xcc,0x34,0xa5,0xe5,0xf1,0x71,0xd8,0x31,0x15,
++0x04,0xc7,0x23,0xc3,0x18,0x96,0x05,0x9a,0x07,0x12,0x80,0xe2,0xeb,0x27,0xb2,0x75,
++0x09,0x83,0x2c,0x1a,0x1b,0x6e,0x5a,0xa0,0x52,0x3b,0xd6,0xb3,0x29,0xe3,0x2f,0x84,
++0x53,0xd1,0x00,0xed,0x20,0xfc,0xb1,0x5b,0x6a,0xcb,0xbe,0x39,0x4a,0x4c,0x58,0xcf,
++0xd0,0xef,0xaa,0xfb,0x43,0x4d,0x33,0x85,0x45,0xf9,0x02,0x7f,0x50,0x3c,0x9f,0xa8,
++0x51,0xa3,0x40,0x8f,0x92,0x9d,0x38,0xf5,0xbc,0xb6,0xda,0x21,0x10,0xff,0xf3,0xd2,
++0xcd,0x0c,0x13,0xec,0x5f,0x97,0x44,0x17,0xc4,0xa7,0x7e,0x3d,0x64,0x5d,0x19,0x73,
++0x60,0x81,0x4f,0xdc,0x22,0x2a,0x90,0x88,0x46,0xee,0xb8,0x14,0xde,0x5e,0x0b,0xdb,
++0xe0,0x32,0x3a,0x0a,0x49,0x06,0x24,0x5c,0xc2,0xd3,0xac,0x62,0x91,0x95,0xe4,0x79,
++0xe7,0xc8,0x37,0x6d,0x8d,0xd5,0x4e,0xa9,0x6c,0x56,0xf4,0xea,0x65,0x7a,0xae,0x08,
++0xba,0x78,0x25,0x2e,0x1c,0xa6,0xb4,0xc6,0xe8,0xdd,0x74,0x1f,0x4b,0xbd,0x8b,0x8a,
++0x70,0x3e,0xb5,0x66,0x48,0x03,0xf6,0x0e,0x61,0x35,0x57,0xb9,0x86,0xc1,0x1d,0x9e,
++0xe1,0xf8,0x98,0x11,0x69,0xd9,0x8e,0x94,0x9b,0x1e,0x87,0xe9,0xce,0x55,0x28,0xdf,
++0x8c,0xa1,0x89,0x0d,0xbf,0xe6,0x42,0x68,0x41,0x99,0x2d,0x0f,0xb0,0x54,0xbb,0x16
++};
++
++constexpr uint32_t aes_xtime(uint32_t value) {
++  return ((value << 1) & 0xff) ^ ((value >> 7) * 0x1b);
++}
++
++struct alignas(64) AesEncryptionTables {
++  uint32_t words[4][256] = {};
++
++  constexpr AesEncryptionTables() {
++    for (int i = 0; i < 256; ++i) {
++      const uint32_t s = S[i];
++      const uint32_t u = aes_xtime(s);
++      const uint32_t v = u ^ s;
++      words[0][i] = (u << 24) | (s << 16) | (s << 8) | v;
++      words[1][i] = (v << 24) | (u << 16) | (s << 8) | s;
++      words[2][i] = (s << 24) | (v << 16) | (u << 8) | s;
++      words[3][i] = (s << 24) | (s << 16) | (v << 8) | u;
++    }
++  }
++};
++
++constexpr AesEncryptionTables aes_encryption_tables;
++} // namespace
++
+ alignas(64) static const char _encodeBlock_toBase64[64] = {
+   'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M',
+   'N', 'O', 'P', 'Q', 'R', 'S', 'T', 'U', 'V', 'W', 'X', 'Y', 'Z',
+@@ -2778,6 +2822,343 @@ class StubGenerator: public StubCodeGenerator {
+     StubRoutines::_unsafe_setmemory    = generate_unsafe_setmemory();
+   }
+ 
++  void aes_scalar_load32(Register dst, Register base, int offset, Register tmp) {
++    __ lbu(dst, Address(base, offset));
++    for (int i = 1; i < 4; ++i) {
++      __ lbu(tmp, Address(base, offset + i));
++      __ slli(dst, dst, 8);
++      __ orr(dst, dst, tmp);
++    }
++  }
++
++  void aes_scalar_store32(Register src, Register base, int offset, Register tmp) {
++    for (int i = 0; i < 3; ++i) {
++      __ srli(tmp, src, 24 - 8 * i);
++      __ sb(tmp, Address(base, offset + i));
++    }
++    __ sb(src, Address(base, offset + 3));
++  }
++
++  void aes_scalar_key_xor(Register dst, Register key, int offset, Register tmp) {
++    __ lwu(tmp, Address(key, offset));
++    __ xorr(dst, dst, tmp);
++  }
++
++  void aes_load_be_words(const Register* dst, Register base, Register tmp) {
++    Label slow, done;
++    if (UseZbb) {
++      __ andi(tmp, base, 3);
++      __ bnez(tmp, slow);
++      for (int j = 0; j < 4; ++j) {
++        __ lwu(dst[j], Address(base, j * 4));
++        __ rev8(dst[j], dst[j]);
++        __ srli(dst[j], dst[j], 32);
++      }
++      __ j(done);
++      __ bind(slow);
++    }
++    for (int j = 0; j < 4; ++j) aes_scalar_load32(dst[j], base, j * 4, tmp);
++    if (UseZbb) __ bind(done);
++  }
++
++  void aes_store_be_words(const Register* src, Register base, Register tmp) {
++    Label slow, done;
++    if (UseZbb) {
++      __ andi(tmp, base, 3);
++      __ bnez(tmp, slow);
++      for (int j = 0; j < 4; ++j) {
++        __ rev8(tmp, src[j]);
++        __ srli(tmp, tmp, 32);
++        __ sw(tmp, Address(base, j * 4));
++      }
++      __ j(done);
++      __ bind(slow);
++    }
++    for (int j = 0; j < 4; ++j) aes_scalar_store32(src[j], base, j * 4, tmp);
++    if (UseZbb) __ bind(done);
++  }
++
++  void aes_table_index(Register dst, Register word, int row) {
++    if (row == 3) {
++      __ andi(dst, word, 255);
++    } else {
++      __ srli(dst, word, 24 - row * 8);
++      if (row != 0) __ andi(dst, dst, 255);
++    }
++  }
++
++  void aes_scalar_encrypt_round(const Register* src, const Register* dst,
++                            const Register* tables, Register kp,
++                            Register index0, Register value0,
++                            Register index1, Register value1) {
++    const Register work[4]={index0,index1,value0,value1};
++    for(int row=0;row<4;++row) {
++      for(int j=0;j<4;++j) aes_table_index(work[j],src[(j+row)&3],row);
++      for(int j=0;j<4;++j) __ shadd(work[j],work[j],tables[row],work[j],2);
++      for(int j=0;j<4;++j) {
++        if(row==0) __ lwu(dst[j],Address(work[j],0));
++        else __ lwu(work[j],Address(work[j],0));
++      }
++      if(row!=0) for(int j=0;j<4;++j) __ xorr(dst[j],dst[j],work[j]);
++    }
++    for(int j=0;j<4;++j) __ lwu(work[j],Address(kp,j*4));
++    for(int j=0;j<4;++j) __ xorr(dst[j],dst[j],work[j]);
++    __ addi(kp,kp,16);
++  }
++
++  // two independent ECB blocks, two table bases, shared round keys.
++  // Each TE_BE table occupies 1024 bytes; the odd table uses a load displacement.
++  void aes_ecb_encrypt_round_pair(const Register* a, const Register* b,
++                    const Register* out_a, const Register* out_b,
++                    const Register* table_base, Register kp, const Register* work) {
++    for (int row=0;row<4;++row) {
++      const Register* src[2] = {a,b};
++      const Register* dst[2] = {out_a,out_b};
++      for (int block=0;block<2;++block) {
++        for (int j=0;j<4;++j) aes_table_index(work[j],src[block][(j+row)&3],row);
++        for (int j=0;j<4;++j)
++          __ shadd(work[j],work[j],table_base[row/2],work[j],2);
++        for (int j=0;j<4;++j) {
++          if (row==0) __ lwu(dst[block][j],Address(work[j],(row&1)*1024));
++          else __ lwu(work[j],Address(work[j],(row&1)*1024));
++        }
++        if (row!=0) for (int j=0;j<4;++j)
++          __ xorr(dst[block][j],dst[block][j],work[j]);
++      }
++    }
++    for (int j=0;j<4;++j) __ lwu(work[j],Address(kp,j*4));
++    for (int j=0;j<4;++j) {
++      __ xorr(out_a[j],out_a[j],work[j]);
++      __ xorr(out_b[j],out_b[j],work[j]);
++    }
++    __ addi(kp,kp,16);
++  }
++
++  // issue four independent final-round S-box loads at a time,
++  // covering two columns from each block. The first row loads directly into
++  // the output words, avoiding eight move instructions per pair of blocks.
++  void aes_ecb_final_sub_pair(const Register* a, const Register* b,
++                        const Register* out_a, const Register* out_b,
++                        Register sbox, const Register* work) {
++    for (int row = 0; row < 4; ++row) {
++      for (int j = 0; j < 4; j += 2) {
++        const Register input[4] = {a[(j + row) & 3], a[(j + 1 + row) & 3],
++                                   b[(j + row) & 3], b[(j + 1 + row) & 3]};
++        const Register output[4] = {out_a[j], out_a[j + 1],
++                                    out_b[j], out_b[j + 1]};
++        for (int i = 0; i < 4; ++i) aes_table_index(work[i], input[i], row);
++        for (int i = 0; i < 4; ++i) __ add(work[i], sbox, work[i]);
++        for (int i = 0; i < 4; ++i) {
++          if (row == 0) __ lbu(output[i], Address(work[i], 0));
++          else          __ lbu(work[i], Address(work[i], 0));
++        }
++        if (row == 0) {
++          for (int i = 0; i < 4; ++i) __ slli(output[i], output[i], 24);
++        } else {
++          if (row != 3) {
++            for (int i = 0; i < 4; ++i) __ slli(work[i], work[i], 24 - row * 8);
++          }
++          for (int i = 0; i < 4; ++i) __ orr(output[i], output[i], work[i]);
++        }
++      }
++    }
++  }
++
++  address generate_aescrypt_scalar_ecb_encrypt() {
++    const StubId stub_id = StubId::stubgen_electronicCodeBook_encryptAESCrypt_id;
++    address start;
++    __ align(CodeEntryAlignment);
++    StubCodeMark mark(this,stub_id);
++    start=__ pc();
++    const Register from=c_rarg0,to=c_rarg1,key=c_rarg2,length=c_rarg3,kp=c_rarg6;
++    const Register tables[2]={t0,t1};
++    const Register a[4]={x18,x19,x20,x21}, an[4]={x22,x23,x24,x25};
++    const Register b[4]={x1,x9,x30,x31}, bn[4]={x7,x14,x15,x17};
++    const Register work[4]={x26,x27,x28,x29};
++    const Register tmp=x28;
++    const RegSet saved=RegSet::of(x9)+RegSet::range(x18,x27);
++    Label pair_loop, rounds, second_round, tail, done;
++    __ enter();
++    __ push_reg(saved,sp);
++    __ addi(sp,sp,-32);
++    __ sd(length,Address(sp,0));
++    // c_rarg2 is caller-saved. Keep the final-key address there during the
++    // pair loop; save the original key base for the next pair and odd tail.
++    __ sd(key,Address(sp,8));
++    // For short input call the original single-block stub directly.
++    __ li(tmp,32);
++    __ bltu(length,tmp,tail);
++    __ lwu(work[0],Address(key,arrayOopDesc::length_offset_in_bytes()-
++                                  arrayOopDesc::base_offset_in_bytes(T_INT)));
++    // int[] expanded key has 44/52/60 words. Its last four words form
++    // the final round key; full rounds finish when kp reaches this address.
++    __ addi(work[0],work[0],-4);
++    __ slli(work[0],work[0],2);
++    __ add(key,key,work[0]);
++    __ la(tables[0],ExternalAddress((address)aes_encryption_tables.words[0]));
++    __ la(tables[1],ExternalAddress((address)aes_encryption_tables.words[2]));
++    __ la(work[3],ExternalAddress((address)S));
++    __ sd(work[3],Address(sp,16));
++
++    __ bind(pair_loop);
++    // Read BOTH complete inputs before writing either output.
++    aes_load_be_words(a,from,tmp);
++    __ addi(kp,from,16);
++    aes_load_be_words(b,kp,tmp);
++    __ ld(kp,Address(sp,8));
++    for (int j=0;j<4;++j) __ lwu(work[j],Address(kp,j*4));
++    for (int j=0;j<4;++j) {
++      __ xorr(a[j],a[j],work[j]); __ xorr(b[j],b[j],work[j]);
++    }
++    __ addi(kp,kp,16);
++    __ j(second_round);
++    __ bind(rounds);
++    aes_ecb_encrypt_round_pair(an,bn,a,b,tables,kp,work);
++    __ bind(second_round);
++    aes_ecb_encrypt_round_pair(a,b,an,bn,tables,kp,work);
++    __ bne(kp,key,rounds);
++
++    // No further full rounds remain. Temporarily use the final-key endpoint
++    // register as the S-box base; kp still holds that endpoint unchanged.
++    __ ld(key,Address(sp,16));
++    aes_ecb_final_sub_pair(an,bn,a,b,key,work);
++    __ mv(key,kp);
++    for (int j=0;j<4;++j) __ lwu(work[j],Address(kp,j*4));
++    for (int j=0;j<4;++j) {
++      __ xorr(a[j],a[j],work[j]); __ xorr(b[j],b[j],work[j]);
++    }
++    aes_store_be_words(a,to,tmp);
++    __ addi(kp,to,16);
++    aes_store_be_words(b,kp,tmp);
++    __ addi(from,from,32);
++    __ addi(to,to,32);
++    __ addi(length,length,-32);
++    __ li(tmp,32);
++    __ bgeu(length,tmp,pair_loop);
++
++    __ bind(tail);
++    __ beqz(length,done);
++    // Existing ECB caller guarantees a multiple of 16: only one block remains.
++    // Preserve the caller's complete return length in sp[0] across this call.
++    assert(StubRoutines::_aescrypt_encryptBlock!=nullptr,"generate single block first");
++    __ ld(key,Address(sp,8));
++    __ far_call(RuntimeAddress(StubRoutines::_aescrypt_encryptBlock));
++    __ bind(done);
++    __ ld(c_rarg0,Address(sp,0));
++    __ addi(sp,sp,32);
++    __ pop_reg(saved,sp);
++    __ leave();
++    __ ret();
++    return start;
++  }
++
++  address generate_aescrypt_scalar_encrypt(bool cbc) {
++    const StubId stub_id = cbc ? StubId::stubgen_cipherBlockChaining_encryptAESCrypt_id
++                               : StubId::stubgen_aescrypt_encryptBlock_id;
++    address start;
++    __ align(CodeEntryAlignment);
++    StubCodeMark mark(this, stub_id);
++    start = __ pc();
++    const Register from = c_rarg0, to = c_rarg1, key = c_rarg2;
++    // CBC ABI retains a3=iv, a4=length. Single-block ABI is unchanged.
++    const Register iv = c_rarg3;
++    const Register length = c_rarg4;
++    const Register tables[4] = {t0, t1, t2, c_rarg5};
++    const Register kp = c_rarg6, pairs = c_rarg7;
++    const Register state[4] = {x18, x19, x20, x21};
++    const Register next[4] = {x22, x23, x24, x25};
++    const Register chain[4] = {x1, x9, x30, x31};
++    const Register index = x26, value = x27, tmp = x28, sbox = x29;
++    const RegSet saved = RegSet::of(x9) + RegSet::range(x18, x27);
++    Label block, round, second_round, done;
++    __ enter();
++    __ push_reg(saved, sp);
++    __ addi(sp, sp, -32);
++    if (cbc) {
++      __ sd(length, Address(sp, 0));
++      __ beqz(length, done);
++    }
++    if (cbc) aes_load_be_words(chain, iv, tmp);
++    __ lwu(pairs, Address(key, arrayOopDesc::length_offset_in_bytes() -
++                                  arrayOopDesc::base_offset_in_bytes(T_INT)));
++    __ srli(pairs, pairs, 2);
++    __ addi(pairs, pairs, -3);
++    __ srli(pairs, pairs, 1); // 4/5/6 pairs after one initial full round
++    __ sd(pairs, Address(sp, 8));
++    for (int i = 0; i < 4; ++i) __ la(tables[i], ExternalAddress((address)aes_encryption_tables.words[i]));
++    __ la(sbox, ExternalAddress((address)S));
++    __ sd(sbox, Address(sp, 16)); // sbox register is lookup scratch inside full rounds
++    __ bind(block);
++    aes_load_be_words(state, from, tmp);
++    __ mv(kp, key);
++    for (int j = 0; j < 4; ++j) {
++      if (cbc) __ xorr(state[j], state[j], chain[j]);
++      aes_scalar_key_xor(state[j], kp, j * 4, value);
++    }
++    __ addi(kp, kp, 16);
++    // Enter the second half first: 9/11/13 full rounds, two emitted bodies.
++    // Avoid a third separately emitted initial-round body.
++    __ ld(pairs, Address(sp, 8));
++    __ addi(pairs, pairs, 1);
++    __ j(second_round);
++    __ bind(round);
++    aes_scalar_encrypt_round(next, state, tables, kp, index, value, tmp, sbox);
++    __ bind(second_round);
++    aes_scalar_encrypt_round(state, next, tables, kp, index, value, tmp, sbox);
++    __ addi(pairs, pairs, -1);
++    __ bnez(pairs, round);
++    __ ld(sbox, Address(sp, 16));
++    const Register index1=tmp, value1=tmp;
++    for (int row=0;row<4;++row) {
++      for (int j=0;j<4;j+=2) {
++        aes_table_index(index,next[(j+row)&3],row);
++        aes_table_index(index1,next[(j+1+row)&3],row);
++        __ add(index,sbox,index);
++        __ add(index1,sbox,index1);
++        __ lbu(value,Address(index,0));
++        __ lbu(value1,Address(index1,0));
++        if (row!=3) {
++          __ slli(value,value,24-row*8);
++          __ slli(value1,value1,24-row*8);
++        }
++        if (row==0) {
++          __ mv(state[j],value);
++          __ mv(state[j+1],value1);
++        } else {
++          __ orr(state[j], state[j], value);
++          __ orr(state[j+1], state[j+1], value1);
++        }
++      }
++    }
++    for (int j = 0; j < 4; j += 2) {
++      __ lwu(value, Address(kp, j * 4));
++      __ lwu(value1, Address(kp, (j + 1) * 4));
++      __ xorr(state[j], state[j], value);
++      __ xorr(state[j+1], state[j+1], value1);
++    }
++    aes_store_be_words(state, to, tmp);
++    if (cbc) {
++      for (int j = 0; j < 4; ++j) __ mv(chain[j], state[j]);
++    }
++    if (cbc) {
++      __ addi(from, from, 16);
++      __ addi(to, to, 16);
++      __ addi(length, length, -16);
++      __ bnez(length, block);
++    }
++    if (cbc) aes_store_be_words(chain, iv, tmp);
++    __ bind(done);
++    if (cbc) __ ld(c_rarg0, Address(sp, 0));
++    else     __ mv(c_rarg0, 0);
++    __ addi(sp, sp, 32);
++    __ pop_reg(saved, sp);
++    __ leave();
++    __ ret();
++    return start;
++  }
++
++
++
+   void aes_load_keys(const Register &key, VectorRegister *working_vregs, int rounds) {
+     const int step = 16;
+     for (int i = 0; i < rounds; i++) {
+@@ -7999,7 +8380,11 @@ static const int64_t right_3_bits = right_n_bits(3);
+       StubRoutines::_montgomerySquare = start;
+     }
+ 
+-    if (UseAESIntrinsics) {
++    if (UseAESIntrinsics && !UseZvkn && UseRiscvExperimentalAES && UseZba && UseZbb) {
++      StubRoutines::_aescrypt_encryptBlock = generate_aescrypt_scalar_encrypt(false);
++      StubRoutines::_electronicCodeBook_encryptAESCrypt = generate_aescrypt_scalar_ecb_encrypt();
++      StubRoutines::_cipherBlockChaining_encryptAESCrypt = generate_aescrypt_scalar_encrypt(true);
++    } else if (UseAESIntrinsics) {
+       StubRoutines::_aescrypt_encryptBlock = generate_aescrypt_encryptBlock();
+       StubRoutines::_aescrypt_decryptBlock = generate_aescrypt_decryptBlock();
+       StubRoutines::_cipherBlockChaining_encryptAESCrypt = generate_cipherBlockChaining_encryptAESCrypt();
+diff --git a/src/hotspot/cpu/riscv/vm_version_riscv.cpp b/src/hotspot/cpu/riscv/vm_version_riscv.cpp
+index 35fbf2c..4c65296 100644
+--- a/src/hotspot/cpu/riscv/vm_version_riscv.cpp
++++ b/src/hotspot/cpu/riscv/vm_version_riscv.cpp
+@@ -448,6 +448,18 @@ void VM_Version::c2_initialize() {
+       warning("Cannot enable UseAESCTRIntrinsics on cpu without UseZbb support.");
+       FLAG_SET_DEFAULT(UseAESCTRIntrinsics, false);
+     }
++  } else if (UseRiscvExperimentalAES && UseZba && UseZbb) {
++    UseAES = UseAES || FLAG_IS_DEFAULT(UseAES);
++    UseAESIntrinsics =
++        UseAESIntrinsics || (UseAES && FLAG_IS_DEFAULT(UseAESIntrinsics));
++    if (UseAESIntrinsics && !UseAES) {
++      warning("UseAESIntrinsics enabled, but UseAES not, enabling");
++      UseAES = true;
++    }
++    if (UseAESCTRIntrinsics) {
++      warning("AES CTR intrinsics are not available without UseZvkn");
++      FLAG_SET_DEFAULT(UseAESCTRIntrinsics, false);
++    }
+   } else {
+     if (UseAES) {
+       warning("AES instructions are not available on this CPU");
+diff --git a/src/hotspot/share/opto/c2compiler.cpp b/src/hotspot/share/opto/c2compiler.cpp
+index 9196d91..0d2c89b 100644
+--- a/src/hotspot/share/opto/c2compiler.cpp
++++ b/src/hotspot/share/opto/c2compiler.cpp
+@@ -267,6 +267,12 @@ bool C2Compiler::is_intrinsic_supported(vmIntrinsics::ID id) {
+   case vmIntrinsics::_setMemory:
+     if (StubRoutines::unsafe_setmemory() == nullptr) return false;
+     break;
++  case vmIntrinsics::_aescrypt_decryptBlock:
++    if (StubRoutines::aescrypt_decryptBlock() == nullptr) return false;
++    break;
++  case vmIntrinsics::_cipherBlockChaining_decryptAESCrypt:
++    if (StubRoutines::cipherBlockChaining_decryptAESCrypt() == nullptr) return false;
++    break;
+   case vmIntrinsics::_electronicCodeBook_encryptAESCrypt:
+     if (StubRoutines::electronicCodeBook_encryptAESCrypt() == nullptr) return false;
+     break;
+@@ -796,9 +802,7 @@ bool C2Compiler::is_intrinsic_supported(vmIntrinsics::ID id) {
+   case vmIntrinsics::_PhantomReference_clear0:
+   case vmIntrinsics::_Class_cast:
+   case vmIntrinsics::_aescrypt_encryptBlock:
+-  case vmIntrinsics::_aescrypt_decryptBlock:
+   case vmIntrinsics::_cipherBlockChaining_encryptAESCrypt:
+-  case vmIntrinsics::_cipherBlockChaining_decryptAESCrypt:
+   case vmIntrinsics::_counterMode_AESCrypt:
+   case vmIntrinsics::_md5_implCompress:
+   case vmIntrinsics::_sha_implCompress:
